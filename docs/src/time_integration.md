@@ -50,6 +50,50 @@ are the following. Further documentation can be found in the
     callbacks, and error-based time step control. In general, you often should not need to worry
     about this if you use Trixi.jl.
 
+## Experimental spatially partitioned AIMEX4,2
+
+`Trixi.AIMEX2(Trixi.AIMEX4_2(), partition)` provides a second-order reference
+implementation of the accelerated IMEX methods of Vermeire and Hedayati Nasab
+([2021](https://doi.org/10.1016/j.jcp.2020.110022)). Individual elements are
+advanced explicitly or implicitly, including their complete spatial residual.
+This differs from splitting the hyperbolic and parabolic operators.
+
+Load `NLsolve` to enable the dense finite-difference Newton backend. With an
+existing hyperbolic `semi`, select solver element IDs using
+
+```julia
+partition = Trixi.AIMEXPartition(semi; implicit_elements = [1, 2])
+algorithm = Trixi.AIMEX2(Trixi.AIMEX4_2(), partition)
+ode = semidiscretize(semi, (0.0, 0.2))
+integrator = Trixi.init(ode, algorithm; dt = 0.005)
+sol = Trixi.solve!(integrator)
+Trixi.aimex_statistics(integrator)
+```
+
+Each successful mixed step solves exactly two implicit stages. Each stage may
+require multiple Newton iterations and RHS evaluations. Intermediate implicit
+states are constructed algebraically to supply the explicit region with stage
+data. A failed stage throws before accepting the solution or time.
+
+The prototype supports fixed CPU meshes (`TreeMesh{1}` and `StructuredMesh{2}`),
+conservative hyperbolic equations, LGL DGSEM with weak-form volume integrals,
+and fixed forward time steps. AMR, MPI/GPU, StepsizeCallback, continuous callbacks,
+and restart output are unsupported. Strong stretching requires a sufficiently
+accurate geometry interpolant; nonpositive geometric Jacobians are rejected.
+
+The examples `tree_1d_dgsem/elixir_advection_aimex.jl` and
+`structured_2d_dgsem/elixir_euler_vortex_aimex.jl` demonstrate a refined interval
+and a periodic vortex crossing a central small-element strip, respectively.
+The vortex example runs one complete period by default; use `trixi_include`
+with a shorter `tspan` during development.
+
+This reference implementation evaluates the full spatial RHS and uses a dense
+implicit solver. It validates temporal order and conservation; it does not yet
+provide the regional-computation acceleration of the paper. The default explicit
+stability polynomial is `1 + z + z^2/2 + z^3/6 + z^4/24`, not a DGSEM-optimized
+polynomial. Increase neither the time step nor the mesh size on the assumption
+that it is a production implicit solver.
+
 ## Custom Optimized Schemes
 
 ### Stabilized Explicit Runge-Kutta Methods

@@ -1,3 +1,13 @@
+@testitem "Type stability: AIMEX4 coefficients" setup=[Setup, TypeStability] tags=[:misc_part1] begin
+    for RealT in (Float32, Float64)
+        tableau = @inferred Trixi.AIMEX4_2(RealT)
+        @test eltype(tableau.c) === RealT
+        @test eltype(tableau.a) === RealT
+        @test isapprox(tableau.b[2] + tableau.b[4], one(RealT))
+        @test isapprox(sum(tableau.b .* tableau.c), RealT(0.5))
+    end
+end
+
 @testsnippet TypeStability begin
     using ForwardDiff
 end

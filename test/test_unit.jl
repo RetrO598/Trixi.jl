@@ -1,3 +1,137 @@
+@testitem "Unit: AIMEX4 partitioned stages" setup=[Setup] tags=[:misc_part1] begin
+    using NLsolve
+    using SciMLBase: ODEProblem
+    using LinearAlgebra
+
+    # A wrong stage order or stale implicit neighbor changes this coupled one-step map.
+    gamma = 1 - 1 / sqrt(2)
+    c3 = (1 + gamma) / 2
+    a43 = (1 / 3) / (gamma + gamma^2)
+    a32 = (1 / 24) / (a43 * gamma^2)
+    A = [0 0 0 0; gamma 0 0 0; c3-a32 a32 0 0; 1-a43 0 a43 0]
+    Ah = [0 0 0 0; 0 gamma 0 0; 0 c3 0 0; 0 1-gamma 0 gamma]
+    b = [0, 1 - gamma, 0, gamma]
+    L = [-1.0 1.0; 50.0 -50.0]
+    u0 = [1.0, 0.2]
+    dt = 0.03
+    for indices in (Int[], [2], [1, 2])
+        PI = Diagonal([i in indices ? 1.0 : 0.0 for i in 1:2])
+        PE = I - PI
+        Y = zeros(2, 4)
+        for i in 1:4
+            r = copy(u0)
+            for j in 1:(i - 1)
+                r += dt * (A[i, j] * PE + Ah[i, j] * PI) * L * Y[:, j]
+            end
+            Y[:, i] = (I - dt * Ah[i, i] * PI * L) \ r
+        end
+        expected = u0 + dt * sum(b[i] * L * Y[:, i] for i in 1:4)
+        partition = Trixi.AIMEXPartition(2, indices)
+        alg = Trixi.AIMEX2(Trixi.AIMEX4_2(), partition;
+                           stage_solver = Trixi.AIMEXNewtonStageSolver())
+        f!(du, u, p, t) = mul!(du, L, u)
+        ode = ODEProblem(f!, u0, (0.0, dt))
+        integrator = Trixi.init(ode, alg; dt)
+        Trixi.step!(integrator)
+        @test isapprox(integrator.u, expected; atol = 2e-12, rtol = 2e-12)
+        @test Trixi.aimex_statistics(integrator).implicit_stages ==
+              (isempty(indices) ? 0 : 2)
+        @test u0 == [1.0, 0.2]
+    end
+    @test_throws ArgumentError Trixi.AIMEXPartition(2, [2, 2])
+    @test_throws ArgumentError Trixi.AIMEXPartition(2, [3])
+    @test_throws ArgumentError Trixi.AIMEXPartition(2, [0])
+end
+
+@testitem "Unit: AIMEX4 nonautonomous convergence and conservation" setup=[Setup] tags=[:misc_part1] begin
+    using NLsolve
+    using SciMLBase: ODEProblem
+    using LinearAlgebra
+    L = [-1.0 1.0; 50.0 -50.0]
+    exact(t) = [sin(t), cos(t)]
+    f!(du, u, p, t) = (du .= L * (u - exact(t)) + [cos(t), -sin(t)])
+    alg = Trixi.AIMEX2(Trixi.AIMEX4_2(), Trixi.AIMEXPartition(2, [2]);
+                       stage_solver = Trixi.AIMEXNewtonStageSolver())
+    errors = Float64[]
+    for dt in (0.02, 0.01, 0.005, 0.0025)
+        ode = ODEProblem(f!, exact(0), (0.0, 0.2))
+        integrator = Trixi.init(ode, alg; dt)
+        sol = Trixi.solve!(integrator)
+        push!(errors, norm(sol.u[end] - exact(0.2)))
+        @test Trixi.aimex_statistics(integrator).implicit_stages == 2 * integrator.iter
+    end
+    @test all(1.8 .< log2.(errors[2:3] ./ errors[3:4]) .< 2.2)
+    # Weighted invariant of this non-symmetric spatial coupling.
+    conservative!(du, u, p, t) = mul!(du, L, u)
+    sol = Trixi.solve(ODEProblem(conservative!, [1.0, 0.2], (0.0, 0.2)), alg;
+                      dt = 0.01)
+    @test isapprox(dot([50.0, 1.0], sol.u[end]), 50.2; atol = 1e-10)
+end
+
+@testitem "Unit: AIMEX4 failure and input validation" setup=[Setup] tags=[:misc_part1] begin
+    using NLsolve
+    using SciMLBase: ODEProblem
+    f!(du, u, p, t) = (du .= u .^ 2 .+ 1)
+    alg = Trixi.AIMEX2(Trixi.AIMEX4_2(), Trixi.AIMEXPartition(1, [1]);
+                       stage_solver = Trixi.AIMEXNewtonStageSolver(maxiters = 0))
+    ode = ODEProblem(f!, [1.0], (0.0, 0.1))
+    integrator = Trixi.init(ode, alg; dt = 0.1)
+    @test_throws ErrorException Trixi.step!(integrator)
+    @test integrator.u == [1.0]
+    @test integrator.t == 0
+    @test integrator.iter == 0
+    # This Riccati stage has a real root at stage 2 but none at stage 4.
+    late_alg = Trixi.AIMEX2(Trixi.AIMEX4_2(), Trixi.AIMEXPartition(1, [1]))
+    late_it = Trixi.init(ODEProblem(f!, [1.0], (0.0, 0.5)), late_alg; dt = 0.5)
+    @test_throws ErrorException Trixi.step!(late_it)
+    @test late_it.u == [1.0] && late_it.t == 0 && late_it.iter == 0
+    @test Trixi.aimex_statistics(late_it).implicit_stages == 1
+    for dt in (0.0, -0.1, Inf, NaN)
+        @test_throws ArgumentError Trixi.init(ode, alg; dt)
+    end
+end
+
+@testitem "Unit: AIMEX4 endpoint and callback handling" setup=[Setup] tags=[:misc_part1] begin
+    using NLsolve
+    using SciMLBase: ODEProblem, DiscreteCallback
+    f!(du, u, p, t) = (du .= -u)
+    alg = Trixi.AIMEX2(Trixi.AIMEX4_2(), Trixi.AIMEXPartition(1, [1]))
+    ode = ODEProblem(f!, [1.0], (0.0, 0.2))
+    times = Float64[]
+    stage_counts = Int[]
+    function record!(it)
+        push!(times, it.t)
+        push!(stage_counts, Trixi.aimex_statistics(it).implicit_stages)
+    end
+    cb = DiscreteCallback((u, t, it) -> true, record!;
+                          save_positions = (false, false))
+    it = Trixi.init(ode, alg; dt = 0.02, callback = CallbackSet(cb))
+    sol = Trixi.solve!(it)
+    @test it.iter == 10
+    @test length(times) == it.iter
+    @test sol.t[end] == 0.2
+    @test Trixi.aimex_statistics(it).implicit_stages == 20
+    @test stage_counts == collect(2:2:20)
+    stopped = Trixi.init(ode, alg; dt = 0.02, callback = CallbackSet(cb))
+    Trixi.add_tstop!(stopped, 0.035)
+    empty!(times)
+    Trixi.solve!(stopped)
+    @test 0.035 in times
+    long_ode = ODEProblem(f!, [1.0], (0.0, 20.0))
+    long_it = Trixi.init(long_ode, alg; dt = 0.02)
+    Trixi.solve!(long_it)
+    @test long_it.iter == 1000
+    periodic_times = Float64[]
+    periodic_cb = Trixi.PeriodicCallback(it -> push!(periodic_times, it.t), 0.035;
+                                         initial_affect = false, final_affect = false)
+    Trixi.solve(ode, alg; dt = 0.02, callback = CallbackSet(periodic_cb))
+    @test isapprox(periodic_times, [k * 0.035 for k in 1:5]; atol = 1e-14)
+    empty_ode = ODEProblem(f!, [1.0], (0.0, 0.0))
+    @test Trixi.solve(empty_ode, alg; dt = 0.02).u[end] == [1.0]
+    @test_throws ArgumentError Trixi.init(ode, alg; dt = 0.02,
+                                          callback = CallbackSet(StepsizeCallback(cfl = 1)))
+end
+
 @testsnippet UnitTests begin
     using LinearAlgebra: norm, dot
     using SparseArrays
