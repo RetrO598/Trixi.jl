@@ -124,16 +124,6 @@ function Trixi.solve_a_butcher_coeffs_unknown!(a_unknown, num_stages, monomial_c
     error("Maximum number of iterations ($max_iter) reached. Cannot find valid sets of coefficients.")
     return nothing
 end
-function Trixi.solve_aimex_stage_backend!(y, residual!,
-                                          solver::Trixi.AIMEXNewtonStageSolver)
-    # The default finite differences work with the existing floating-point DG
-    # caches, unlike forwarding Dual-valued trial states into those caches.
-    result = nlsolve(residual!, copy(y); method = :newton,
-                     ftol = solver.abstol, xtol = zero(eltype(y)),
-                     iterations = solver.maxiters)
-    copyto!(y, result.zero)
-    return result.iterations
-end
 end # @muladd
 
 end # module TrixiNLsolveExt

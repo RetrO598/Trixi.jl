@@ -1,13 +1,35 @@
+@testitem "Unit: AIMEX4 tableau coefficients" setup=[Setup] tags=[:misc_part1] begin
+    for RealT in (Float32, Float64)
+        beta3 = RealT(0.140731765178)
+        beta4 = RealT(0.015475456717)
+        tableau = @inferred Trixi.AIMEX4_2(RealT)
+        @test eltype(tableau.a) == RealT
+        @test tableau == Trixi.AIMEX4_2(RealT; beta3, beta4)
+        @test isapprox(sum(tableau.b), one(RealT); rtol = 10eps(RealT))
+        @test isapprox(sum(tableau.b .* tableau.c), RealT(0.5); rtol = 10eps(RealT))
+        # Recover the current stability polynomial through an independent stage recurrence.
+        for z in (Complex{RealT}(-0.8, 0), Complex{RealT}(-0.1, 0.2))
+            stages = ones(typeof(z), 4)
+            for i in 2:4, j in 1:(i - 1)
+                stages[i] += z * tableau.a[i, j] * stages[j]
+            end
+            amplification = 1 + z * sum(tableau.b .* stages)
+            expected = 1 + z + z^2 / 2 + beta3 * z^3 + beta4 * z^4
+            @test isapprox(amplification, expected; rtol = 30eps(RealT))
+        end
+    end
+end
+
 @testitem "Unit: AIMEX4 partitioned stages" setup=[Setup] tags=[:misc_part1] begin
-    using NLsolve
+    using Krylov
     using SciMLBase: ODEProblem
     using LinearAlgebra
 
     # A wrong stage order or stale implicit neighbor changes this coupled one-step map.
     gamma = 1 - 1 / sqrt(2)
     c3 = (1 + gamma) / 2
-    a43 = (1 / 3) / (gamma + gamma^2)
-    a32 = (1 / 24) / (a43 * gamma^2)
+    a43 = (2 * 0.140731765178) / (gamma + gamma^2)
+    a32 = 0.015475456717 / (a43 * gamma^2)
     A = [0 0 0 0; gamma 0 0 0; c3-a32 a32 0 0; 1-a43 0 a43 0]
     Ah = [0 0 0 0; 0 gamma 0 0; 0 c3 0 0; 0 1-gamma 0 gamma]
     b = [0, 1 - gamma, 0, gamma]
@@ -28,7 +50,7 @@
         expected = u0 + dt * sum(b[i] * L * Y[:, i] for i in 1:4)
         partition = Trixi.AIMEXPartition(2, indices)
         alg = Trixi.AIMEX2(Trixi.AIMEX4_2(), partition;
-                           stage_solver = Trixi.AIMEXNewtonStageSolver())
+                           stage_solver = Trixi.AIMEXNewtonKrylovStageSolver())
         f!(du, u, p, t) = mul!(du, L, u)
         ode = ODEProblem(f!, u0, (0.0, dt))
         integrator = Trixi.init(ode, alg; dt)
@@ -37,6 +59,10 @@
         @test Trixi.aimex_statistics(integrator).implicit_stages ==
               (isempty(indices) ? 0 : 2)
         @test u0 == [1.0, 0.2]
+        if !isempty(indices)
+            @test integrator.alg.stage_solver.workspace isa Krylov.GmresWorkspace
+            @test integrator.alg.stage_solver.builds == 0
+        end
     end
     @test_throws ArgumentError Trixi.AIMEXPartition(2, [2, 2])
     @test_throws ArgumentError Trixi.AIMEXPartition(2, [3])
@@ -44,14 +70,14 @@
 end
 
 @testitem "Unit: AIMEX4 nonautonomous convergence and conservation" setup=[Setup] tags=[:misc_part1] begin
-    using NLsolve
+    using Krylov
     using SciMLBase: ODEProblem
     using LinearAlgebra
     L = [-1.0 1.0; 50.0 -50.0]
     exact(t) = [sin(t), cos(t)]
     f!(du, u, p, t) = (du .= L * (u - exact(t)) + [cos(t), -sin(t)])
     alg = Trixi.AIMEX2(Trixi.AIMEX4_2(), Trixi.AIMEXPartition(2, [2]);
-                       stage_solver = Trixi.AIMEXNewtonStageSolver())
+                       stage_solver = Trixi.AIMEXNewtonKrylovStageSolver())
     errors = Float64[]
     for dt in (0.02, 0.01, 0.005, 0.0025)
         ode = ODEProblem(f!, exact(0), (0.0, 0.2))
@@ -69,11 +95,11 @@ end
 end
 
 @testitem "Unit: AIMEX4 failure and input validation" setup=[Setup] tags=[:misc_part1] begin
-    using NLsolve
+    using Krylov
     using SciMLBase: ODEProblem
     f!(du, u, p, t) = (du .= u .^ 2 .+ 1)
     alg = Trixi.AIMEX2(Trixi.AIMEX4_2(), Trixi.AIMEXPartition(1, [1]);
-                       stage_solver = Trixi.AIMEXNewtonStageSolver(maxiters = 0))
+                       stage_solver = Trixi.AIMEXNewtonKrylovStageSolver(maxiters = 0))
     ode = ODEProblem(f!, [1.0], (0.0, 0.1))
     integrator = Trixi.init(ode, alg; dt = 0.1)
     @test_throws ErrorException Trixi.step!(integrator)
@@ -92,7 +118,7 @@ end
 end
 
 @testitem "Unit: AIMEX4 endpoint and callback handling" setup=[Setup] tags=[:misc_part1] begin
-    using NLsolve
+    using Krylov
     using SciMLBase: ODEProblem, DiscreteCallback
     f!(du, u, p, t) = (du .= -u)
     alg = Trixi.AIMEX2(Trixi.AIMEX4_2(), Trixi.AIMEXPartition(1, [1]))

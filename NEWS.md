@@ -8,9 +8,6 @@ for human readability.
 ## Changes in the v0.17 lifecycle
 
 #### Added
-- Experimental spatially partitioned AIMEX4,2 reference time integration for
-  conservative hyperbolic DGSEM problems on fixed 1D tree and 2D structured meshes,
-  with two implicit stage solves per mixed time step and an optional NLsolve backend.
 - Added multi-GPU support for 2D `P4estMesh`es, i.e., GPU computations with MPI
   ([#3240]). A local CUDA/ROCm-aware MPI installation is required. For configuration, see
   [Parallelization](https://trixi-framework.org/TrixiDocumentation/stable/parallelization/#parallel_system_MPI)

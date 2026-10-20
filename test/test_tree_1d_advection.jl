@@ -1,22 +1,3 @@
-@testitem "TreeMesh1D Advection: AIMEX temporal convergence and conservation" setup=[
-    Setup,
-    TreeMesh1DAdvection
-] tags=[:tree_part1] begin
-    using NLsolve
-    using LinearAlgebra: norm
-    trixi_include(@__MODULE__, joinpath(EXAMPLES_DIR, "elixir_advection_aimex.jl");
-                  tspan = (0.0, 0.2), dt = 0.02)
-    solutions = [Trixi.solve(ode, ode_algorithm; dt = h).u[end]
-                 for h in (0.02, 0.01, 0.005)]
-    order = log2(norm(solutions[1] - solutions[2]) /
-                 norm(solutions[2] - solutions[3]))
-    @test 1.8 < order < 2.2
-    @test isapprox(Trixi.integrate(solutions[end], semi), Trixi.integrate(ode.u0, semi);
-                   atol = 1e-10)
-    @test Trixi.aimex_statistics(integrator).implicit_stages == 2 * integrator.iter
-    @test 0 < length(partition.implicit_indices) < length(ode.u0)
-end
-
 @testsnippet TreeMesh1DAdvection begin
     EXAMPLES_DIR = joinpath(examples_dir(), "tree_1d_dgsem")
 end

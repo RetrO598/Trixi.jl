@@ -5,7 +5,7 @@
 include("tableaus.jl")
 
 """
-    AIMEX2(tableau, partition; stage_solver=AIMEXNewtonStageSolver())
+    AIMEX2(tableau, partition; stage_solver=AIMEXNewtonKrylovStageSolver())
 
 Experimental fixed-step, spatially partitioned AIMEX4,2 reference integrator.
 Use `AIMEX4_2()` for `tableau` and `AIMEXPartition` for `partition`.
@@ -22,7 +22,7 @@ struct AIMEX2{Tableau, Solver} <: AbstractTimeIntegrationAlgorithm
 end
 
 function AIMEX2(tableau::AIMEXTableau2, partition::AIMEXPartition;
-                stage_solver = AIMEXNewtonStageSolver())
+                stage_solver = AIMEXNewtonKrylovStageSolver())
     return AIMEX2(tableau, partition, stage_solver)
 end
 
@@ -86,6 +86,11 @@ function init(ode::ODEProblem, alg::AIMEX2;
     if !(ode.u0 isa Vector{<:AbstractFloat}) || length(ode.u0) != alg.partition.ndofs
         throw(ArgumentError("AIMEX requires a vector matching the fixed partition."))
     end
+    if ode.p isa AbstractSemidiscretization
+        ode.p isa SemidiscretizationHyperbolic ||
+            throw(ArgumentError("AIMEX requires a hyperbolic P4est semidiscretization."))
+        _aimex_element_layout(ode.p, alg.partition)
+    end
     if callback !== nothing
         isempty(callback.continuous_callbacks) ||
             throw(ArgumentError("AIMEX does not support continuous callbacks."))
@@ -95,6 +100,9 @@ function init(ode::ODEProblem, alg::AIMEX2;
             end
         end
     end
+    stage_solver = initialize_aimex_stage_solver(alg.stage_solver, ode.u0,
+                                                 alg.partition)
+    alg = AIMEX2(alg.tableau, alg.partition; stage_solver)
     u = copy(ode.u0)
     ni = length(alg.partition.implicit_indices)
     opts = AIMEXOptions(callback, false, maxiters,
@@ -153,6 +161,7 @@ function aimex_implicit_stage!(integrator, stage, dt)
         return nothing
     end
     integrator.counters.attempted_implicit_stages += 1
+    prepare_aimex_stage_solver!(alg.stage_solver, alpha)
     iterations = solve_aimex_stage_backend!(integrator.y, residual!, alg.stage_solver)
     # Restore RHS/face caches to the accepted state, not the last FD perturbation.
     residual!(integrator.residual, integrator.y)

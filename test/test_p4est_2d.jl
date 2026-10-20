@@ -2,6 +2,385 @@
     EXAMPLES_DIR = joinpath(examples_dir(), "p4est_2d_dgsem")
 end
 
+@testsnippet AIMEXP4est begin
+    include(joinpath(@__DIR__, "aimex_p4est_test_helpers.jl"))
+end
+
+@testitem "P4estMesh2D: AIMEX constant state" setup=[Setup] tags=[:p4est_part1] begin
+    using Krylov, ILUZero
+    equations = CompressibleEulerEquations2D(1.4)
+    solver = DGSEM(polydeg = 3, surface_flux = flux_lax_friedrichs)
+    mesh = P4estMesh((2, 2); polydeg = 1, coordinates_min = (-1.0, -1.0),
+                     coordinates_max = (1.0, 1.0), periodicity = true)
+    semi = SemidiscretizationHyperbolic(mesh, equations, initial_condition_constant,
+                                        solver;
+                                        boundary_conditions = boundary_condition_periodic)
+    part = Trixi.AIMEXPartition(semi; implicit_elements = [1, 3])
+    ode = semidiscretize(semi, (0.0, 0.001))
+    config = Trixi.AIMEXNewtonKrylovStageSolver(semi, part; subdomains = 2)
+    result = Trixi.solve!(Trixi.init(ode,
+                                     Trixi.AIMEX2(Trixi.AIMEX4_2(), part;
+                                                  stage_solver = config); dt = 0.001))
+    @test isapprox(result.u[end], ode.u0; atol = 1e-12, rtol = 1e-12)
+end
+
+@testitem "P4estMesh2D: elixir_euler_vortex_aimex.jl" setup=[
+    Setup, P4estMesh2D
+] tags=[:p4est_part1] begin
+    using Krylov, ILUZero
+    using OrdinaryDiffEqLowOrderRK: RK4, solve
+    cells = (8, 4)
+    for (stretching_, selected) in ((0.0, [3, 4, 11, 12]), (0.6, nothing))
+        trixi_include(@__MODULE__, joinpath(EXAMPLES_DIR, "elixir_euler_vortex_aimex.jl");
+                      cells_per_dimension = cells, tspan = (0.0, 0.004), dt = 0.002,
+                      callbacks = nothing, implicit_elements_override = selected,
+                      subdomains = 2, stretching = stretching_, explicit_target_dt = 0.12)
+        Base.invokelatest() do
+            @test mesh isa P4estMesh{2}
+            @test Trixi.nmortars(solver, semi.cache) == 0
+            @test Trixi.nelements(solver, semi.cache) == prod(cells)
+            @test integrator.t == 0.004
+            @test Trixi.aimex_statistics(integrator).implicit_stages == 4
+            @test 0 < length(partition.implicit_indices) < length(ode.u0)
+            expected = selected === nothing ?
+                       [i + (j - 1) * 8 for j in 1:4 for i in 3:6] : selected
+            @test implicit_elements == expected
+            reference = solve(ode, RK4(); dt = 0.00025, adaptive = false,
+                              save_everystep = false)
+            @test isapprox(sol.u[end], reference.u[end]; atol = 1e-8, rtol = 1e-7)
+            for x in (SVector(-5.0, 0.0), SVector(1.0, 2.0))
+                @test initial_condition_aimex_vortex(x, 0.0, equations) ≈
+                      initial_condition_aimex_vortex(x + SVector(20.0, 20.0),
+                                                     20.0, equations)
+            end
+            if stretching_ == 0
+                bound_x = 1 + 5 / (2pi) + sqrt(1.4)
+                bound_y = 5 / (2pi) + sqrt(1.4)
+                expected_dt = 1 / (4 * (bound_x / 2.5 + bound_y / 5))
+                @test all(isapprox.(local_dt_estimates, expected_dt; rtol = 1e-13))
+            end
+        end
+    end
+end
+
+@testitem "P4estMesh2D: AIMEX graph Jacobian" setup=[Setup] tags=[:p4est_part1] begin
+    using Krylov, ILUZero, LinearAlgebra
+
+    for degree in (2, 3, 4)
+        mesh = if degree == 4
+            mapping = (xi, eta) -> SVector(xi + 0.05 * sinpi(xi) * sinpi(eta),
+                                           eta + 0.04 * sinpi(xi) * sinpi(eta))
+            P4estMesh((3, 2); polydeg = degree, mapping, periodicity = true)
+        else
+            P4estMesh((3, 2); polydeg = 1, coordinates_min = (-1.0, -1.0),
+                      coordinates_max = (1.0, 1.0), periodicity = true)
+        end
+        equations = CompressibleEulerEquations2D(1.4)
+        solver = DGSEM(; polydeg = degree, surface_flux = flux_lax_friedrichs)
+        semi = SemidiscretizationHyperbolic(mesh, equations,
+                                            initial_condition_convergence_test, solver;
+                                            boundary_conditions = boundary_condition_periodic)
+        ode = semidiscretize(semi, (0.0, 0.002))
+        part = Trixi.AIMEXPartition(semi; implicit_elements = [1, 3, 6])
+        @test length(part.implicit_indices) == 3 * 4 * (degree + 1)^2
+        graph = Trixi._aimex_element_graph(semi)
+        @test all(e in graph.neighbors[v] for e in 1:6 for v in graph.neighbors[e])
+        config = Trixi.AIMEXNewtonKrylovStageSolver(semi, part;
+                                                    preconditioner = :schwarz_ilu0,
+                                                    subdomains = 2, overlap = 1)
+        it = Trixi.init(ode, Trixi.AIMEX2(Trixi.AIMEX4_2(), part;
+                                          stage_solver = config); dt = 0.001)
+        y = copy(ode.u0[part.implicit_indices])
+        state, du = copy(ode.u0), similar(ode.u0)
+        function residual!(out, z)
+            state[part.implicit_indices] .= z
+            ode.f(du, state, semi, 0.0003)
+            out .= z .- y .- 0.0003 .* du[part.implicit_indices]
+        end
+        p = it.alg.stage_solver.schwarz
+        Trixi.build_aimex_schwarz!(p, residual!, y, it.alg.stage_solver.work)
+        reference = zeros(length(y), length(y))
+        plus, minus, gp, gm = ntuple(_ -> similar(y), 4)
+        for col in eachindex(y)
+            copyto!(plus, y)
+            copyto!(minus, y)
+            h = cbrt(eps(Float64)) * max(abs(y[col]), 1.0)
+            plus[col] += h
+            minus[col] -= h
+            residual!(gp, plus)
+            residual!(gm, minus)
+            reference[:, col] .= (gp .- gm) ./ (2h)
+        end
+        @test isapprox(Matrix(p.matrix), reference; atol = 1e-9, rtol = 1e-8)
+        identity = Trixi.init(ode, Trixi.AIMEX2(Trixi.AIMEX4_2(), part); dt = 0.001)
+        Trixi.solve!(it)
+        Trixi.solve!(identity)
+        @test isapprox(it.u, identity.u; atol = 1e-10, rtol = 1e-10)
+        @test Trixi.aimex_statistics(it).implicit_stages == 4
+        empty = Trixi.AIMEXPartition(semi; implicit_elements = Int[])
+        @test isempty(empty.implicit_indices)
+        @test_throws ArgumentError Trixi.AIMEXPartition(semi; implicit_elements = [0])
+        @test_throws ArgumentError Trixi.AIMEXPartition(semi; implicit_elements = [1, 1])
+        @test_throws ArgumentError Trixi._aimex_element_layout(semi,
+                                                               Trixi.AIMEXPartition(length(ode.u0),
+                                                                                    [1]))
+    end
+end
+
+@testitem "P4estMesh2D: AIMEX rotated interfaces" setup=[Setup, AIMEXP4est] tags=[:p4est_part1] begin
+    using Krylov, ILUZero, LinearAlgebra
+    mktempdir() do dir
+        mesh = P4estMesh{2}(aimex_rotated_fixture(joinpath(dir, "rotated.inp")))
+        equations = CompressibleEulerEquations2D(1.4)
+        solver = DGSEM(polydeg = 2, surface_flux = flux_lax_friedrichs)
+        semi = SemidiscretizationHyperbolic(mesh, equations,
+                                            initial_condition_convergence_test, solver;
+                                            boundary_conditions = (;
+                                                                   all = BoundaryConditionDirichlet(initial_condition_convergence_test)))
+        graph = Trixi._aimex_element_graph(semi)
+        @test any(==(-1), graph.increment)
+        part = Trixi.AIMEXPartition(semi; implicit_elements = [1, 2, 3, 4])
+        ode = semidiscretize(semi, (0.0, 0.001))
+        config = Trixi.AIMEXNewtonKrylovStageSolver(semi, part;
+                                                    preconditioner = :schwarz_ilu0,
+                                                    subdomains = 2, overlap = 1,
+                                                    frozen_jacobian = true)
+        it = Trixi.init(ode, Trixi.AIMEX2(Trixi.AIMEX4_2(), part;
+                                          stage_solver = config); dt = 0.001)
+        y = copy(ode.u0)
+        du = similar(y)
+        function residual!(out, z)
+            ode.f(du, z, semi, 0.0003)
+            out .= z .- y .- 0.0003 .* du
+        end
+        p = it.alg.stage_solver.schwarz
+        Trixi.build_aimex_schwarz!(p, residual!, y, it.alg.stage_solver.work)
+        reference = zeros(length(y), length(y))
+        plus, minus, gp, gm = ntuple(_ -> similar(y), 4)
+        for col in eachindex(y)
+            copyto!(plus, y)
+            copyto!(minus, y)
+            h = cbrt(eps(Float64)) * max(abs(y[col]), 1.0)
+            plus[col] += h
+            minus[col] -= h
+            residual!(gp, plus)
+            residual!(gm, minus)
+            reference[:, col] .= (gp .- gm) ./ (2h)
+        end
+        @test isapprox(Matrix(p.matrix), reference; atol = 1e-9, rtol = 1e-8)
+        identity = Trixi.init(ode, Trixi.AIMEX2(Trixi.AIMEX4_2(), part); dt = 0.001)
+        Trixi.solve!(it)
+        Trixi.solve!(identity)
+        @test isapprox(it.u, identity.u; atol = 1e-10, rtol = 1e-10)
+        permutation = [4, 2, 1, 3]
+        other_mesh = P4estMesh{2}(aimex_rotated_fixture(joinpath(dir, "permuted.inp");
+                                                        permutation))
+        other = SemidiscretizationHyperbolic(other_mesh, equations,
+                                             initial_condition_convergence_test, solver;
+                                             boundary_conditions = (;
+                                                                    all = BoundaryConditionDirichlet(initial_condition_convergence_test)))
+        other_part = Trixi.AIMEXPartition(other; implicit_elements = 1:4)
+        other_config = Trixi.AIMEXNewtonKrylovStageSolver(other, other_part;
+                                                          subdomains = 2,
+                                                          frozen_jacobian = true)
+        other_ode = semidiscretize(other, (0.0, 0.001))
+        result = Trixi.solve!(Trixi.init(other_ode,
+                                         Trixi.AIMEX2(Trixi.AIMEX4_2(), other_part;
+                                                      stage_solver = other_config);
+                                         dt = 0.001))
+        @test isapprox(reshape(result.u[end], 36, 4), reshape(it.u, 36, 4)[:, permutation];
+                       atol = 1e-10, rtol = 1e-10)
+    end
+end
+
+@testitem "P4estMesh2D: AIMEX vortex convergence and conservation" setup=[
+    Setup, P4estMesh2D
+] tags=[:p4est_part1] begin
+    using Krylov, ILUZero, LinearAlgebra
+    using OrdinaryDiffEqLowOrderRK: RK4, solve
+    trixi_include(@__MODULE__, joinpath(EXAMPLES_DIR, "elixir_euler_vortex_aimex.jl");
+                  cells_per_dimension = (8, 4), tspan = (0.0, 0.0), callbacks = nothing,
+                  implicit_elements_override = [11, 12, 19, 20], subdomains = 2)
+    ode_test = semidiscretize(semi, (0.0, 0.08))
+    reference = solve(ode_test, RK4(); dt = 0.0005, adaptive = false,
+                      save_everystep = false)
+    errors = Float64[]
+    for h in (0.02, 0.01, 0.005)
+        it = Trixi.init(ode_test, ode_algorithm; dt = h)
+        Trixi.solve!(it)
+        push!(errors, norm(it.u - reference.u[end]))
+        integral = Trixi.integrate(it.u, semi; normalize = false) -
+                   Trixi.integrate(ode_test.u0, semi; normalize = false)
+        @test maximum(abs, integral) < 1e-9
+    end
+    @test all(3.5 .< errors[1:2] ./ errors[2:3] .< 4.5)
+end
+
+@testitem "P4estMesh2D: AIMEX rejects mortars" setup=[Setup] tags=[:p4est_part1] begin
+    mesh = P4estMesh((1, 1); polydeg = 1, coordinates_min = (-1.0, -1.0),
+                     coordinates_max = (1.0, 1.0), periodicity = true,
+                     initial_refinement_level = 1)
+    function refine_corner(p4est, which_tree, quadrant)
+        q = unsafe_load(quadrant)
+        return Cint(q.x == 0 && q.y == 0 && q.level == 1)
+    end
+    refine_corner_c = @cfunction(refine_corner, Cint,
+                                 (Ptr{Trixi.p4est_t}, Ptr{Trixi.p4est_topidx_t},
+                                  Ptr{Trixi.p4est_quadrant_t}))
+    Trixi.refine_p4est!(mesh.p4est, false, refine_corner_c, C_NULL)
+    equations = CompressibleEulerEquations2D(1.4)
+    solver = DGSEM(polydeg = 2, surface_flux = flux_lax_friedrichs)
+    semi = SemidiscretizationHyperbolic(mesh, equations, initial_condition_constant,
+                                        solver;
+                                        boundary_conditions = boundary_condition_periodic)
+    @test Trixi.nmortars(solver, semi.cache) > 0
+    @test_throws ArgumentError Trixi.AIMEXPartition(semi; implicit_elements = [1])
+    @test_throws ArgumentError Trixi._aimex_element_graph(semi)
+end
+
+@testitem "P4estMesh2D: AIMEX fully implicit reference" setup=[Setup] tags=[:p4est_part1] begin
+    using Krylov, ILUZero
+    mesh = P4estMesh((2, 2); polydeg = 1, coordinates_min = (-1.0, -1.0),
+                     coordinates_max = (1.0, 1.0), periodicity = true)
+    equations = CompressibleEulerEquations2D(1.4)
+    solver = DGSEM(polydeg = 2, surface_flux = flux_lax_friedrichs)
+    semi = SemidiscretizationHyperbolic(mesh, equations,
+                                        initial_condition_convergence_test, solver;
+                                        boundary_conditions = boundary_condition_periodic)
+    h = 0.0005
+    ode = semidiscretize(semi, (0.0, h))
+    gamma = 1 - inv(sqrt(2.0))
+    # With no explicit unknowns, AIMEX4,2 reduces to SDIRK2. Solve its two
+    # stage equations independently with dense centered-difference Newton.
+    function reference_stage(base, time)
+        z = copy(base)
+        du = similar(z)
+        g = similar(z)
+        plus, minus, fp, fm = ntuple(_ -> similar(z), 4)
+        J = zeros(length(z), length(z))
+        function residual!(out, x)
+            ode.f(du, x, semi, time)
+            out .= x .- base .- gamma * h .* du
+        end
+        for iteration in 1:8
+            residual!(g, z)
+            maximum(abs, g) <= 5e-14 && return z
+            for column in eachindex(z)
+                copyto!(plus, z)
+                copyto!(minus, z)
+                delta = cbrt(eps(Float64)) * max(abs(z[column]), 1.0)
+                plus[column] += delta
+                minus[column] -= delta
+                residual!(fp, plus)
+                residual!(fm, minus)
+                J[:, column] .= (fp .- fm) ./ (2delta)
+            end
+            z .-= J \ g
+        end
+        error("Dense SDIRK reference failed to converge")
+    end
+    second = reference_stage(ode.u0, gamma * h)
+    k2 = similar(second)
+    ode.f(k2, second, semi, gamma * h)
+    expected = reference_stage(ode.u0 .+ (1 - gamma) * h .* k2, h)
+    part = Trixi.AIMEXPartition(semi; implicit_elements = 1:4)
+    for frozen in (false, true)
+        cfg = Trixi.AIMEXNewtonKrylovStageSolver(semi, part;
+                                                 preconditioner = :schwarz_ilu0,
+                                                 subdomains = 2, overlap = 1,
+                                                 frozen_jacobian = frozen)
+        result = Trixi.solve!(Trixi.init(ode,
+                                         Trixi.AIMEX2(Trixi.AIMEX4_2(), part;
+                                                      stage_solver = cfg); dt = h))
+        @test isapprox(result.u[end], expected; atol = 2e-11, rtol = 1e-11)
+    end
+end
+
+@testitem "P4estMesh2D: AIMEX Schwarz ILU0 and cache reuse" setup=[
+    Setup, AIMEXP4est
+] tags=[:p4est_part1] begin
+    using Krylov, ILUZero, LinearAlgebra, SparseArrays
+    mesh = P4estMesh((3, 2); polydeg = 1, coordinates_min = (-1.0, -1.0),
+                     coordinates_max = (1.0, 1.0), periodicity = true)
+    equations = CompressibleEulerEquations2D(1.4)
+    solver = DGSEM(polydeg = 2, surface_flux = flux_lax_friedrichs)
+    semi = SemidiscretizationHyperbolic(mesh, equations,
+                                        initial_condition_convergence_test, solver;
+                                        boundary_conditions = boundary_condition_periodic)
+    ode = semidiscretize(semi, (0.0, 0.002))
+    part = Trixi.AIMEXPartition(semi; implicit_elements = [1, 2, 3, 5, 6])
+    base = Trixi.solve!(Trixi.init(ode, Trixi.AIMEX2(Trixi.AIMEX4_2(), part);
+                                   dt = 0.001))
+    for overlap in (0, 1, 2), frozen in (false, true)
+        cfg = Trixi.AIMEXNewtonKrylovStageSolver(semi, part;
+                                                 subdomains = 3, overlap,
+                                                 frozen_jacobian = frozen, reuse = 20)
+        alg = Trixi.AIMEX2(Trixi.AIMEX4_2(), part; stage_solver = cfg)
+        a, b = Trixi.init(ode, alg; dt = 0.001), Trixi.init(ode, alg; dt = 0.001)
+        @test a.alg.stage_solver.schwarz !== b.alg.stage_solver.schwarz
+        Trixi.solve!(a)
+        @test isapprox(a.u, base.u[end]; atol = 1e-10, rtol = 1e-10)
+        @test a.alg.stage_solver.builds > 0
+        ps = a.alg.stage_solver.schwarz
+        v = cos.(eachindex(a.y))
+        expected = zeros(length(v))
+        actual = similar(v)
+        for domain in ps.domains
+            L, U = aimex_reference_ilu0(domain.matrix)
+            expected[domain.indices] .+= U \ (L \ v[domain.indices])
+            @test ILUZero.nnz(domain.factor) == nnz(domain.matrix)
+        end
+        Trixi.apply_aimex_schwarz!(actual, ps, v)
+        @test isapprox(actual, expected; atol = 1e-10, rtol = 1e-10)
+        builds = a.alg.stage_solver.builds
+        @test builds == 1
+        # Identical stage coefficients preserve the cached Jacobian and factors.
+        Trixi.prepare_aimex_stage_solver!(a.alg.stage_solver, a.alg.stage_solver.alpha)
+        @test a.alg.stage_solver.preconditioner_valid
+        Trixi.prepare_aimex_stage_solver!(a.alg.stage_solver, 0.012)
+        @test !a.alg.stage_solver.preconditioner_valid
+        @test b.alg.stage_solver.builds == 0
+        # A shortened final step changes alpha and requires a fresh build.
+        short = semidiscretize(semi, (0.0, 0.0015))
+        c = Trixi.init(short, alg; dt = 0.001)
+        Trixi.solve!(c)
+        @test c.alg.stage_solver.builds == 2
+    end
+    @test_throws ArgumentError Trixi.AIMEXNewtonKrylovStageSolver(semi, part;
+                                                                  subdomains = 6)
+    @test_throws ArgumentError Trixi.AIMEXNewtonKrylovStageSolver(semi, part;
+                                                                  overlap = -1)
+    empty_part = Trixi.AIMEXPartition(semi; implicit_elements = Int[])
+    empty_cfg = Trixi.AIMEXNewtonKrylovStageSolver(semi, empty_part)
+    explicit = Trixi.init(ode,
+                          Trixi.AIMEX2(Trixi.AIMEX4_2(), empty_part;
+                                       stage_solver = empty_cfg); dt = 0.001)
+    Trixi.solve!(explicit)
+    @test Trixi.aimex_statistics(explicit).implicit_stages == 0
+    @test all(isfinite, explicit.u)
+    partial = Trixi.AIMEXPartition(length(ode.u0), [1])
+    @test_throws ArgumentError Trixi.init(ode, Trixi.AIMEX2(Trixi.AIMEX4_2(), partial);
+                                          dt = 0.001)
+    # A configured preconditioner cannot be reused for a different element set.
+    other = Trixi.AIMEXPartition(semi; implicit_elements = [1, 2])
+    cfg = Trixi.AIMEXNewtonKrylovStageSolver(semi, part; subdomains = 1)
+    @test_throws ArgumentError Trixi.init(ode,
+                                          Trixi.AIMEX2(Trixi.AIMEX4_2(), other;
+                                                       stage_solver = cfg); dt = 0.001)
+    cache = Trixi.init(ode, Trixi.AIMEX2(Trixi.AIMEX4_2(), part; stage_solver = cfg);
+                       dt = 0.001)
+    failure = try
+        Trixi.build_aimex_schwarz!(cache.alg.stage_solver.schwarz,
+                                   (out, z) -> fill!(out, 0), cache.y,
+                                   cache.alg.stage_solver.work)
+        nothing
+    catch e
+        e
+    end
+    @test failure !== nothing
+    @test occursin("ILU(0)", sprint(showerror, failure))
+end
+
 @testitem "P4estMesh2D: elixir_advection_basic.jl" setup=[Setup, P4estMesh2D] tags=[:p4est_part1] begin
     @test_trixi_include(joinpath(EXAMPLES_DIR, "elixir_advection_basic.jl"),
                         # Expected errors are exactly the same as with TreeMesh!

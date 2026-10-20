@@ -1,27 +1,3 @@
-@testitem "StructuredMesh2D: AIMEX stretched Euler vortex" setup=[Setup, StructuredMesh2D] tags=[:structured] begin
-    using NLsolve
-    using LinearAlgebra: norm
-    trixi_include(@__MODULE__, joinpath(EXAMPLES_DIR, "elixir_euler_vortex_aimex.jl");
-                  cells_per_dimension = (4, 2), polydeg = 3,
-                  tspan = (0.0, 0.2), dt = 0.02)
-    solutions = [Trixi.solve(ode, ode_algorithm; dt = h).u[end]
-                 for h in (0.02, 0.01, 0.005)]
-    order = log2(norm(solutions[1] - solutions[2]) /
-                 norm(solutions[2] - solutions[3]))
-    @test 1.8 < order < 2.2
-    @test isapprox(Trixi.integrate(solutions[end], semi), Trixi.integrate(ode.u0, semi);
-                   atol = 1e-10)
-    @test Trixi.aimex_statistics(integrator).implicit_stages == 2 * integrator.iter
-    @test 0 < length(partition.implicit_indices) < length(ode.u0)
-    @test minimum(semi.cache.elements.inverse_jacobian) > 0
-    # A low-order interpolant of a strongly stretched mapping can fold a cell.
-    bad_solver = DGSEM(polydeg = 2, surface_flux = flux_lax_friedrichs)
-    bad_semi = SemidiscretizationHyperbolic(mesh, equations,
-                                            initial_condition_aimex_vortex, bad_solver;
-                                            boundary_conditions = boundary_condition_periodic)
-    @test_throws ArgumentError Trixi.AIMEXPartition(bad_semi; implicit_elements)
-end
-
 @testsnippet StructuredMesh2D begin
     EXAMPLES_DIR = joinpath(examples_dir(), "structured_2d_dgsem")
 end
