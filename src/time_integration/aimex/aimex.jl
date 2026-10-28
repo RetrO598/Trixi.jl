@@ -7,22 +7,25 @@ include("tableaus.jl")
 """
     AIMEX2(tableau, partition; stage_solver=AIMEXNewtonKrylovStageSolver())
 
-Experimental fixed-step, spatially partitioned AIMEX4,2 reference integrator.
-Use `AIMEX4_2()` for `tableau` and `AIMEXPartition` for `partition`.
+Experimental fixed-step, spatially partitioned second-order AIMEX reference integrator.
+Use `AIMEXTableau2(Val(stages); beta)` for 4–10 stages, or `AIMEX4_2()` for
+the original four-stage defaults, and `AIMEXPartition` for `partition`.
 Both regions use the complete spatial RHS and consistent stage states at their
 interface. This prototype evaluates the full RHS, so it is intended to validate
 accuracy and conservation, not to demonstrate regional-computation speedups.
 Only forward integration on a fixed mesh is supported; AMR, StepsizeCallback,
-continuous callbacks, and restart output are unsupported.
+and continuous callbacks are unsupported. SaveRestartCallback supports restart output.
+The algorithm stores stage-solver configuration; each integrator creates its own
+runtime workspace in `stage_solver_cache`.
 """
-struct AIMEX2{Tableau, Solver} <: AbstractTimeIntegrationAlgorithm
+struct AIMEX2{Tableau,Solver} <: AbstractTimeIntegrationAlgorithm
     tableau::Tableau
     partition::AIMEXPartition
     stage_solver::Solver
 end
 
 function AIMEX2(tableau::AIMEXTableau2, partition::AIMEXPartition;
-                stage_solver = AIMEXNewtonKrylovStageSolver())
+    stage_solver=AIMEXNewtonKrylovStageSolver())
     return AIMEX2(tableau, partition, stage_solver)
 end
 
@@ -33,15 +36,15 @@ mutable struct AIMEXStatistics
     rhs_evaluations::Int
 end
 
-mutable struct AIMEXOptions{Callback, RealT}
+mutable struct AIMEXOptions{Callback,RealT}
     callback::Callback
     adaptive::Bool
     maxiters::Int
     tstops::Vector{RealT}
 end
 
-mutable struct AIMEXIntegrator{RealT, U, P, Sol, F, Alg, Options} <:
-               AbstractTimeIntegrator
+mutable struct AIMEXIntegrator{RealT,U,P,Sol,F,Alg,StageSolverCache,Options} <:
+    AbstractTimeIntegrator
     u::U
     du::U
     u_tmp::U
@@ -61,6 +64,7 @@ mutable struct AIMEXIntegrator{RealT, U, P, Sol, F, Alg, Options} <:
     sol::Sol
     f::F
     alg::Alg
+    stage_solver_cache::StageSolverCache
     opts::Options
     finalstep::Bool
     counters::AIMEXStatistics
@@ -70,48 +74,49 @@ end
     aimex_statistics(integrator)
 
 Return AIMEX counters, distinguishing attempted/successful implicit stages,
-Newton iterations, and full spatial RHS evaluations. Each successful mixed step
+Newton iterations, and stage RHS evaluations. RHS calls made directly by callbacks
+are not included. Each successful mixed step
 uses two implicit stage solves, irrespective of their Newton iteration counts.
 """
 aimex_statistics(integrator::AIMEXIntegrator) = integrator.counters
 
 function init(ode::ODEProblem, alg::AIMEX2;
-              dt, callback::Union{CallbackSet, Nothing} = nothing,
-              adaptive = false, maxiters = typemax(Int), kwargs...)
+    dt, callback::Union{CallbackSet,Nothing}=nothing,
+    adaptive=false, maxiters=typemax(Int), kwargs...)
     t, dt = promote(float(first(ode.tspan)), dt)
     if !(isfinite(dt) && dt > 0 && isfinite(t) && isfinite(last(ode.tspan)) &&
-         last(ode.tspan) >= t) || adaptive
+        last(ode.tspan) >= t) || adaptive
         throw(ArgumentError("AIMEX requires a finite positive fixed dt and forward time."))
     end
     if !(ode.u0 isa Vector{<:AbstractFloat}) || length(ode.u0) != alg.partition.ndofs
         throw(ArgumentError("AIMEX requires a vector matching the fixed partition."))
     end
     if ode.p isa AbstractSemidiscretization
-        ode.p isa SemidiscretizationHyperbolic ||
-            throw(ArgumentError("AIMEX requires a hyperbolic P4est semidiscretization."))
-        _aimex_element_layout(ode.p, alg.partition)
+        ode.p isa
+            Union{SemidiscretizationHyperbolic,SemidiscretizationHyperbolicParabolic} ||
+            throw(ArgumentError("AIMEX requires a hyperbolic or hyperbolic-parabolic P4est semidiscretization."))
+        _aimex_partition_elements(ode.p, alg.partition)
     end
     if callback !== nothing
         isempty(callback.continuous_callbacks) ||
             throw(ArgumentError("AIMEX does not support continuous callbacks."))
         for cb in callback.discrete_callbacks
-            if cb.affect! isa Union{AMRCallback, StepsizeCallback, SaveRestartCallback}
+            if cb.affect! isa Union{AMRCallback,StepsizeCallback}
                 throw(ArgumentError("This callback is unsupported by fixed-grid AIMEX."))
             end
         end
     end
-    stage_solver = initialize_aimex_stage_solver(alg.stage_solver, ode.u0,
-                                                 alg.partition)
-    alg = AIMEX2(alg.tableau, alg.partition; stage_solver)
+    stage_solver_cache = initialize_aimex_stage_solver(alg.stage_solver, ode.u0,
+        alg.partition)
     u = copy(ode.u0)
     ni = length(alg.partition.implicit_indices)
     opts = AIMEXOptions(callback, false, maxiters,
-                        [convert(typeof(t), last(ode.tspan))])
+        [convert(typeof(t), last(ode.tspan))])
     integrator = AIMEXIntegrator(u, zero(u), zero(u), zero(u), zero(u), zero(u),
-                                 zero(u), zeros(eltype(u), ni), zeros(eltype(u), ni),
-                                 zeros(eltype(u), ni), t, one(t), dt, dt, 0, ode.p,
-                                 (prob = ode,), ode.f, alg, opts,
-                                 t == last(ode.tspan), AIMEXStatistics(0, 0, 0, 0))
+        zero(u), zeros(eltype(u), ni), zeros(eltype(u), ni),
+        zeros(eltype(u), ni), t, one(t), dt, dt, 0, ode.p,
+        (prob=ode,), ode.f, alg, stage_solver_cache, opts,
+        t == last(ode.tspan), AIMEXStatistics(0, 0, 0, 0))
     initialize_callbacks!(callback, integrator)
     return integrator
 end
@@ -119,7 +124,7 @@ end
 get_tmp_cache(integrator::AIMEXIntegrator) = (integrator.work,)
 DiffEqBase.get_tstops_array(integrator::AIMEXIntegrator) = integrator.opts.tstops
 derivative_discontinuity!(::AIMEXIntegrator, ::Bool) = false
-terminate!(integrator::AIMEXIntegrator) = (integrator.finalstep = true; nothing)
+terminate!(integrator::AIMEXIntegrator) = (integrator.finalstep=true; nothing)
 
 function add_tstop!(integrator::AIMEXIntegrator, t)
     t >= integrator.t || throw(ArgumentError("Cannot add a past time stop."))
@@ -142,7 +147,7 @@ function aimex_implicit_stage!(integrator, stage, dt)
     time = integrator.t + alg.tableau.c[stage] * dt
     for (j, i) in enumerate(indices)
         r = integrator.u[i]
-        if stage == 4
+        if stage == length(alg.tableau.c)
             r += dt * (1 - gamma) * integrator.ki2[i]
         end
         integrator.r[j] = r
@@ -161,16 +166,18 @@ function aimex_implicit_stage!(integrator, stage, dt)
         return nothing
     end
     integrator.counters.attempted_implicit_stages += 1
-    prepare_aimex_stage_solver!(alg.stage_solver, alpha)
-    iterations = solve_aimex_stage_backend!(integrator.y, residual!, alg.stage_solver)
-    # Restore RHS/face caches to the accepted state, not the last FD perturbation.
+    prepare_aimex_stage_solver!(integrator.stage_solver_cache, alpha)
+    iterations = solve_aimex_stage_backend!(integrator.y, residual!, alg.stage_solver,
+        integrator.stage_solver_cache)
+    # Reevaluate the converged stage for the componentwise residual check and
+    # the stage derivative used by the subsequent updates.
     residual!(integrator.residual, integrator.y)
     solver = alg.stage_solver
     for j in eachindex(integrator.y)
         scale = max(abs(integrator.y[j]), abs(integrator.r[j]))
         if !(abs(integrator.residual[j]) <= solver.abstol + solver.reltol * scale)
             error("AIMEX stage $stage failed at t=$(integrator.t), dt=$dt: " *
-                  "residual=$(maximum(abs, integrator.residual))")
+                "residual=$(maximum(abs, integrator.residual))")
         end
     end
     integrator.counters.implicit_stages += 1
@@ -195,8 +202,8 @@ function step!(integrator::AIMEXIntegrator)
     # Bound accumulated roundoff from repeated additions, and snap only to the
     # next scheduled stop so no intervening output time can be skipped.
     if isapprox(integrator.t + dt, next_stop;
-                rtol = 8 * (integrator.iter + 1) * eps(typeof(integrator.t)),
-                atol = zero(dt))
+        rtol=8 * (integrator.iter + 1) * eps(typeof(integrator.t)),
+        atol=zero(dt))
         dt = next_stop - integrator.t
     end
     isfinite(dt) && dt > 0 || throw(ArgumentError("Invalid AIMEX timestep."))
@@ -221,21 +228,21 @@ function step!(integrator::AIMEXIntegrator)
         aimex_rhs!(integrator, integrator.t + tab.c[2] * dt)
         copyto!(integrator.k2, integrator.du)
     end
-    for stage in 3:4
+    for stage in 3:length(tab.c)
         for i in ie
             previous = stage == 3 ? integrator.k2[i] : integrator.du[i]
             integrator.u_tmp[i] = integrator.u[i] +
-                                  dt *
-                                  (tab.a[stage, 1] * integrator.k1[i] +
-                                   tab.a[stage, stage - 1] * previous)
+                dt *
+                (tab.a[stage, 1] * integrator.k1[i] +
+                tab.a[stage, stage-1] * previous)
         end
-        if stage == 3
+        if stage < length(tab.c)
             for i in ii
                 integrator.u_tmp[i] = integrator.u[i] +
-                                      dt * tab.c[3] * integrator.ki2[i]
+                    dt * tab.c[stage] * integrator.ki2[i]
             end
         else
-            aimex_implicit_stage!(integrator, 4, dt)
+            aimex_implicit_stage!(integrator, stage, dt)
         end
         if !isempty(ie)
             aimex_rhs!(integrator, integrator.t + tab.c[stage] * dt)
@@ -244,7 +251,7 @@ function step!(integrator::AIMEXIntegrator)
     # No accepted state or time is changed before both implicit stages succeed.
     for i in ie
         integrator.u[i] += dt * (tab.b[2] * integrator.k2[i] +
-                            tab.b[4] * integrator.du[i])
+            tab.b[end] * integrator.du[i])
     end
     for (j, i) in enumerate(ii)
         integrator.u[i] = integrator.y[j]
@@ -264,6 +271,6 @@ function solve!(integrator::AIMEXIntegrator)
     finalize_callbacks(integrator)
     prob = integrator.sol.prob
     return TimeIntegratorSolution((first(prob.tspan), integrator.t),
-                                  (prob.u0, integrator.u), prob)
+        (prob.u0, integrator.u), prob)
 end
 end # @muladd

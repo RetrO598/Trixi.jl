@@ -23,33 +23,17 @@ struct SchwarzILU0Preconditioner
     groups::Vector{Vector{Int}}
 end
 
-# Nodal-line volume coupling and oriented face-node coupling of weak LGL DGSEM.
+# Expand the spatial stencil into dense variable blocks at each coupled node.
 function graph_pattern(layout)
     nb, bs = length(layout.elements), layout.block_size
     nv, nodes = layout.nvariables, layout.nnodes
     targets = [[Int[] for _ in 1:bs] for _ in 1:nb]
-    for b in 1:nb, column in 1:bs
-        node = cld(column, nv)
-        i, j = mod1(node, nodes), cld(node, nodes)
-        for k in 1:nodes, v in 1:nv
-            push!(targets[b][column],
-                (b - 1) * bs + v + nv * (k - 1) + nv * nodes * (j - 1))
-            push!(targets[b][column],
-                (b - 1) * bs + v + nv * (i - 1) + nv * nodes * (k - 1))
-        end
-    end
-    # Every oriented interface contributes both directions. LGL surface lifting
-    # couples only matching face nodes, even on a rotated/curved physical face.
-    for (a, b, sa, sb, increment) in layout.faces
-        for k in 1:nodes
-            other = increment == 1 ? k : nodes + 1 - k
-            ia, ja = Trixi._aimex_face_indices(sa, k, nodes)
-            ib, jb = Trixi._aimex_face_indices(sb, other, nodes)
-            na, nb_ = ia + nodes * (ja - 1), ib + nodes * (jb - 1)
-            for v in 1:nv, w in 1:nv
-                ca, cb = v + nv * (na - 1), v + nv * (nb_ - 1)
-                push!(targets[a][ca], (b - 1) * bs + w + nv * (nb_ - 1))
-                push!(targets[b][cb], (a - 1) * bs + w + nv * (na - 1))
+    for (column, node_rows) in enumerate(layout.nodal_pattern)
+        b, node = cld(column, nodes^2), mod1(column, nodes^2)
+        for v in 1:nv
+            local_column = (node - 1) * nv + v
+            for row in node_rows, w in 1:nv
+                push!(targets[b][local_column], (row - 1) * nv + w)
             end
         end
     end
