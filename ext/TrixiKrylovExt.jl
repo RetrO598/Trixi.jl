@@ -2,8 +2,8 @@ module TrixiKrylovExt
 
 using Trixi, Krylov, LinearAlgebra
 mutable struct AIMEXNewtonKrylovCache{SchwarzT}
-    workspace::Krylov.GmresWorkspace{Float64,Float64,Vector{Float64}}
-    work::NTuple{8,Vector{Float64}}
+    workspace::Krylov.GmresWorkspace{Float64, Float64, Vector{Float64}}
+    work::NTuple{8, Vector{Float64}}
     calls::Int
     builds::Int
     linear_iterations::Int
@@ -13,7 +13,7 @@ mutable struct AIMEXNewtonKrylovCache{SchwarzT}
 end
 
 function Trixi.initialize_aimex_stage_solver(config::Trixi.AIMEXNewtonKrylovStageSolver,
-    u::Vector, partition::Trixi.AIMEXPartition)
+                                             u::Vector, partition::Trixi.AIMEXPartition)
     eltype(u) == Float64 || throw(ArgumentError("Newton--GMRES requires Float64 states."))
     (config.layout === nothing || partition.implicit_indices == config.indices) ||
         throw(ArgumentError("Newton--GMRES configuration does not match partition."))
@@ -21,8 +21,8 @@ function Trixi.initialize_aimex_stage_solver(config::Trixi.AIMEXNewtonKrylovStag
     n == 0 && return nothing
     schwarz = config.preconditioner == :schwarz_ilu0 ?
               Trixi.create_aimex_schwarz_preconditioner(config, n) : nothing
-    return AIMEXNewtonKrylovCache(Krylov.GmresWorkspace(n, n, Vector{Float64}; memory=40),
-        ntuple(_ -> zeros(n), 8), 0, 0, 0, NaN, schwarz, false)
+    return AIMEXNewtonKrylovCache(Krylov.GmresWorkspace(n, n, Vector{Float64}; memory = 40),
+                                  ntuple(_ -> zeros(n), 8), 0, 0, 0, NaN, schwarz, false)
 end
 
 function Trixi.prepare_aimex_stage_solver!(s::AIMEXNewtonKrylovCache, alpha)
@@ -43,14 +43,14 @@ function apply_stage_preconditioner!(out, s, v)
 end
 
 function Trixi.solve_aimex_stage_backend!(y, residual!,
-    config::Trixi.AIMEXNewtonKrylovStageSolver,
-    s::AIMEXNewtonKrylovCache)
+                                          config::Trixi.AIMEXNewtonKrylovStageSolver,
+                                          s::AIMEXNewtonKrylovCache)
     s.calls += 1
     g, perturbed, gp, _, _, trial, gt, rhs = s.work
     residual!(g, y)
     maximum(abs, g) <= config.nonlinear_abstol && return 0
     if s.schwarz !== nothing &&
-        (!s.preconditioner_valid || (s.calls - 1) % config.reuse == 0)
+       (!s.preconditioner_valid || (s.calls - 1) % config.reuse == 0)
         Trixi.build_aimex_schwarz!(s.schwarz, residual!, y, s.work)
         s.builds += 1
         s.preconditioner_valid = true
@@ -70,9 +70,9 @@ function Trixi.solve_aimex_stage_backend!(y, residual!,
         return out
     end
     J = config.frozen_jacobian ? Trixi.aimex_schwarz_operator(s.schwarz) :
-        Trixi.LinearMap{Float64}(jvp!, n; ismutating=true)
+        Trixi.LinearMap{Float64}(jvp!, n; ismutating = true)
     P = Trixi.LinearMap{Float64}((out, v) -> apply_stage_preconditioner!(out, s, v), n;
-        ismutating=true)
+                                 ismutating = true)
     for iteration in 1:(config.maxiters)
         gnorm = maximum(abs, g)
         gnorm <= config.nonlinear_abstol && return iteration - 1
@@ -80,12 +80,12 @@ function Trixi.solve_aimex_stage_backend!(y, residual!,
         tolerance = config.linear_reltol === nothing ?
                     max(1e-6, min(1e-3, 0.1 * gnorm)) : config.linear_reltol
         Trixi.TimerOutputs.@timeit Trixi.timer() "AIMEX GMRES" Krylov.gmres!(s.workspace, J,
-            rhs; N=P,
-            rtol=tolerance,
-            atol=1e-15,
-            restart=true,
-            itmax=320,
-            reorthogonalization=true)
+                                                                             rhs; N = P,
+                                                                             rtol = tolerance,
+                                                                             atol = 1e-15,
+                                                                             restart = true,
+                                                                             itmax = 320,
+                                                                             reorthogonalization = true)
         s.linear_iterations += s.workspace.stats.niter
         s.workspace.stats.solved || error("AIMEX GMRES failed: $(s.workspace.stats.status)")
         step = s.workspace.x

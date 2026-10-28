@@ -6,8 +6,8 @@ using Trixi: AIMEXNewtonKrylovStageSolver
 struct SchwarzSubdomain
     indices::Vector{Int}
     entries::Vector{Int}
-    matrix::SparseMatrixCSC{Float64,Int}
-    factor::ILUZero.ILU0Precon{Float64,Int,Float64}
+    matrix::SparseMatrixCSC{Float64, Int}
+    factor::ILUZero.ILU0Precon{Float64, Int, Float64}
     rhs::Vector{Float64}
     solution::Vector{Float64}
 end
@@ -17,7 +17,7 @@ struct SchwarzILU0Preconditioner
     values::Vector{Float64}
     ranges::Matrix{UnitRange{Int}}
     domains::Vector{SchwarzSubdomain}
-    matrix::SparseMatrixCSC{Float64,Int}
+    matrix::SparseMatrixCSC{Float64, Int}
     entries::Vector{Int}
     block_size::Int
     groups::Vector{Vector{Int}}
@@ -75,7 +75,7 @@ function graph_domains(graph, count, overlap)
     end
     domains = Vector{Int}[]
     for domain in 1:count
-        core = order[(fld((domain-1)*nb, count)+1):fld(domain*nb, count)]
+        core = order[(fld((domain - 1) * nb, count) + 1):fld(domain * nb, count)]
         blocks = Set(core)
         for layer in 1:overlap
             expanded = union(blocks, (v for b in blocks for v in graph[b]))
@@ -114,15 +114,15 @@ function jacobian_groups(rows, columns, n, nv)
     end
     all(length(unique(colors[row])) == length(row) for row in sources) ||
         error("Invalid AIMEX nodal Jacobian coloring")
-    groups = [Int[] for _ in 1:((maximum(colors)+1)*nv)]
+    groups = [Int[] for _ in 1:((maximum(colors) + 1) * nv)]
     for node in 1:nodes, v in 1:nv
-        push!(groups[colors[node]*nv+v], (node - 1) * nv + v)
+        push!(groups[colors[node] * nv + v], (node - 1) * nv + v)
     end
     return filter(!isempty, groups)
 end
 
 function Trixi.create_aimex_schwarz_preconditioner(config::AIMEXNewtonKrylovStageSolver,
-    n::Int)
+                                                   n::Int)
     bs = config.layout.block_size
     rows, columns, values, ranges = graph_pattern(config.layout)
     domain_blocks = graph_domains(config.graph, config.subdomains, config.overlap)
@@ -136,7 +136,7 @@ function Trixi.create_aimex_schwarz_preconditioner(config::AIMEXNewtonKrylovStag
     for blocks in domain_blocks
         indices = Int[]
         for b in blocks
-            append!(indices, ((b-1)*bs+1):(b*bs))
+            append!(indices, ((b - 1) * bs + 1):(b * bs))
         end
         matrix = pattern[indices, indices]
         entries = Int[]
@@ -146,11 +146,11 @@ function Trixi.create_aimex_schwarz_preconditioner(config::AIMEXNewtonKrylovStag
         end
         factor = ILUZero.ILU0Precon(matrix)
         push!(domains,
-            SchwarzSubdomain(indices, entries, matrix, factor,
-                zeros(length(indices)), zeros(length(indices))))
+              SchwarzSubdomain(indices, entries, matrix, factor,
+                               zeros(length(indices)), zeros(length(indices))))
     end
     return SchwarzILU0Preconditioner(rows, values, ranges, domains, pattern,
-        global_entries, bs, groups)
+                                     global_entries, bs, groups)
 end
 
 function Trixi.build_aimex_schwarz!(p::SchwarzILU0Preconditioner, residual!, y, work)
@@ -190,7 +190,7 @@ function Trixi.build_aimex_schwarz!(p::SchwarzILU0Preconditioner, residual!, y, 
             ILUZero.ilu0!(local_.factor, local_.matrix)
             factor = local_.factor
             if !all(isfinite, factor.l_nzval) || !all(isfinite, factor.u_nzval) ||
-                any(i -> iszero(factor.u_nzval[factor.u_colptr[i+1]-1]), 1:(factor.n))
+               any(i -> iszero(factor.u_nzval[factor.u_colptr[i + 1] - 1]), 1:(factor.n))
                 error("AIMEX Schwarz ILU(0) failed: nonfinite factor or zero pivot")
             end
         end
