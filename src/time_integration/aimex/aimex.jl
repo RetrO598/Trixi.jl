@@ -9,7 +9,7 @@ include("tableaus.jl")
 
 Experimental fixed-step, spatially partitioned second-order AIMEX reference integrator.
 Use `AIMEXTableau2(Val(stages); beta)` for 4–10 stages, or `AIMEX4_2()` for
-the original four-stage defaults, and `AIMEXPartition` for `partition`.
+the default four-stage tableau, and `AIMEXPartition` for `partition`.
 Both regions use the complete spatial RHS and consistent stage states at their
 interface. This prototype evaluates the full RHS, so it is intended to validate
 accuracy and conservation, not to demonstrate regional-computation speedups.
@@ -74,13 +74,17 @@ end
     aimex_statistics(integrator)
 
 Return AIMEX counters, distinguishing attempted/successful implicit stages,
-Newton iterations, and stage RHS evaluations. RHS calls made directly by callbacks
-are not included. Each successful mixed step
-uses two implicit stage solves, irrespective of their Newton iteration counts.
+Newton iterations, and RHS evaluations. The RHS counter includes evaluations
+for Jacobian assembly and products, but excludes calls made directly by callbacks.
+Each mixed step uses two implicit solves for AIMEX2 and AIMEXROW6_2, or four
+for AIMEXROS34PW2.
 """
 aimex_statistics(integrator::AIMEXIntegrator) = integrator.counters
 
-function init(ode::ODEProblem, alg::AIMEX2;
+include("rosenbrock.jl")
+include("ros34pw2.jl")
+
+function init(ode::ODEProblem, alg::Union{AIMEX2, AIMEXROW6_2, AIMEXROS34PW2};
               dt, callback::Union{CallbackSet, Nothing} = nothing,
               adaptive = false, maxiters = typemax(Int), kwargs...)
     t, dt = promote(float(first(ode.tspan)), dt)
@@ -106,8 +110,12 @@ function init(ode::ODEProblem, alg::AIMEX2;
             end
         end
     end
-    stage_solver_cache = initialize_aimex_stage_solver(alg.stage_solver, ode.u0,
-                                                       alg.partition)
+    stage_solver_cache = if isempty(alg.partition.implicit_indices) &&
+                            alg isa Union{AIMEXROW6_2, AIMEXROS34PW2}
+        nothing
+    else
+        initialize_aimex_stage_solver(alg.stage_solver, ode.u0, alg.partition)
+    end
     u = copy(ode.u0)
     ni = length(alg.partition.implicit_indices)
     opts = AIMEXOptions(callback, false, maxiters,
@@ -188,9 +196,6 @@ end
 function step!(integrator::AIMEXIntegrator)
     integrator.finalstep && return nothing
     integrator.iter < integrator.opts.maxiters || error("AIMEX exceeded maxiters.")
-    @unpack alg = integrator
-    tab = alg.tableau
-    ie, ii = alg.partition.explicit_indices, alg.partition.implicit_indices
     t_end = last(integrator.sol.prob.tspan)
     next_stop = t_end
     for stop in integrator.opts.tstops
@@ -210,6 +215,17 @@ function step!(integrator::AIMEXIntegrator)
     integrator.t + dt > integrator.t ||
         throw(ArgumentError("AIMEX timestep cannot advance floating-point time."))
     integrator.dt = dt
+    aimex_step!(integrator, integrator.alg, dt)
+    integrator.t += dt
+    integrator.iter += 1
+    integrator.finalstep = integrator.t >= t_end
+    handle_callbacks!(integrator.opts.callback, integrator)
+    return nothing
+end
+
+function aimex_step!(integrator, alg::AIMEX2, dt)
+    tab = alg.tableau
+    ie, ii = alg.partition.explicit_indices, alg.partition.implicit_indices
     copyto!(integrator.u_tmp, integrator.u)
     if !isempty(ie)
         aimex_rhs!(integrator, integrator.t)
@@ -256,10 +272,6 @@ function step!(integrator::AIMEXIntegrator)
     for (j, i) in enumerate(ii)
         integrator.u[i] = integrator.y[j]
     end
-    integrator.t += dt
-    integrator.iter += 1
-    integrator.finalstep = integrator.t >= t_end
-    handle_callbacks!(integrator.opts.callback, integrator)
     return nothing
 end
 

@@ -8,10 +8,9 @@ Construct a `stages`-stage, second-order accelerated IMEX tableau, with
 Only stages 2 and `stages` require implicit solves. Intermediate stage times
 are equidistant between `gamma = 1 - 1 / sqrt(2)` and 1.
 
-The four-stage defaults preserve [`AIMEX4_2`](@ref). For 5–10 stages, defaults
-are recovered from the original electronic supplement of Vermeire and Hedayati
+The defaults are recovered from the electronic supplement of Vermeire and Hedayati
 Nasab (2021), DOI: 10.1016/j.jcp.2020.110022, using the explicit tableaus optimized
-for spatial polynomial degree k = 3. Other spatial discretizations may require
+for spatial polynomial degree k = 2. Other spatial discretizations may require
 custom `beta` and timestep selection. The stage count is a type parameter so
 that the tableau and stage loop can specialize without dynamic dispatch.
 """
@@ -22,32 +21,33 @@ struct AIMEXTableau2{Stages, RealT, Length}
 end
 
 # Stability coefficients beta_m = b' * A^(m - 1) * ones(s), m = 3:s,
-# recovered from aimex/explicit/3_s_{A,b}.txt in the publisher supplement:
+# recovered from aimex/explicit/2_s_{A,b}.txt in the publisher supplement:
 # https://ars.els-cdn.com/content/image/1-s2.0-S0021999120307968-mmc1.zip
-# Keep the pre-existing four-stage defaults unchanged.
-_aimex_default_beta(::Val{4}) = (0.140731765178, 0.015475456717)
+_aimex_default_beta(::Val{4}) = (0.1419554272584705, 0.0170133913281698)
 function _aimex_default_beta(::Val{5})
-    (0.1495199856293345, 0.024470375248291622, 0.0017277598691773147)
+    (0.1495222472890562, 0.024544105843663934, 0.0017562371804380021)
 end
 function _aimex_default_beta(::Val{6})
-    (0.1540202912670494, 0.028960445111083942, 0.003106514315024611, 0.0001470956372773098)
+    (0.15405889234214887, 0.029069179308347202, 0.0031512229800036012,
+     0.00015217194431659355)
 end
 function _aimex_default_beta(::Val{7})
-    (0.1569934998180897, 0.03192620254308527, 0.004148356617199231, 0.0003158495015578053,
-     1.0799305305272543e-05)
+    (0.1570084227059916, 0.032013913497388, 0.004191823780108107, 0.0003237152597712764,
+     1.1312379328683494e-05)
 end
 function _aimex_default_beta(::Val{8})
-    (0.15905521988924728, 0.033981724397774325, 0.0049308047781732684,
-     0.00047051343412606055, 2.6831930405803607e-05, 6.969654805214067e-07)
+    (0.1590223637777335, 0.03402552382611624, 0.004962531003138143,
+     0.00047813957042731745, 2.7680723181072954e-05, 7.343991885831984e-07)
 end
 function _aimex_default_beta(::Val{9})
-    (0.16056565058104535, 0.03549108747611578, 0.005534736856054598, 0.0006040114287443724,
-     4.4220250870125116e-05, 1.962190452274305e-06, 4.007397991515828e-08)
+    (0.16048367565469537, 0.035485602401162455, 0.005549602075505932,
+     0.0006094977361976125, 4.510491822299994e-05, 2.033536089276985e-06,
+     4.2440314856793145e-08)
 end
 function _aimex_default_beta(::Val{10})
-    (0.16168398631292577, 0.03660944372422741, 0.006000105411198485, 0.0007154903120921742,
-     6.096186794016131e-05, 3.5370099662224572e-06, 1.257784091388987e-07,
-     2.0761407733229046e-09)
+    (0.1615619622601033, 0.03656317357146126, 0.0059995007709075995, 0.0007181096757757808,
+     6.162300482524382e-05, 3.615576455614023e-06, 1.3061959613097777e-07,
+     2.201690227520004e-09)
 end
 
 function _aimex_default_beta(::Val)
@@ -96,16 +96,17 @@ function AIMEXTableau2(stages::Val{Stages}, ::Type{RealT} = Float64;
 end
 
 """
-    AIMEX4_2(RealT=Float64; beta3=0.140731765178, beta4=0.015475456717)
+    AIMEX4_2(RealT=Float64; beta3, beta4)
 
 Construct the four-stage, second-order accelerated IMEX tableau of
 Vermeire and Hedayati Nasab (2021), DOI: 10.1016/j.jcp.2020.110022.
 `beta3` and `beta4` are the cubic and quartic explicit stability-polynomial
-coefficients. Only stages 2 and 4 require implicit solves.
+coefficients and default to the supplement's k = 2 scheme, as in
+[`AIMEXTableau2`](@ref). Only stages 2 and 4 require implicit solves.
 """
 function AIMEX4_2(::Type{RealT} = Float64;
-                  beta3 = RealT(0.140731765178),
-                  beta4 = RealT(0.015475456717)) where {RealT <: AbstractFloat}
+                  beta3 = _aimex_default_beta(Val(4))[1],
+                  beta4 = _aimex_default_beta(Val(4))[2]) where {RealT <: AbstractFloat}
     beta3, beta4 = RealT(beta3), RealT(beta4)
     if !(isfinite(beta3) && isfinite(beta4)) || iszero(beta3)
         throw(ArgumentError("Finite coefficients and nonzero beta3 are required."))

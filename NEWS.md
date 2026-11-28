@@ -8,6 +8,11 @@ for human readability.
 ## Changes in the v0.17 lifecycle
 
 #### Added
+- Added `Trixi.AIMEXROS34PW2` with eight or ten explicit stages and four
+  implicit Rosenbrock solves for third-order integration on a fixed partition.
+- Added the experimental `Trixi.AIMEXROW6_2` integrator for autonomous systems
+  with a fixed spatial partition. It uses six explicit stages and two Rosenbrock-W
+  solves with a shared shifted Jacobian, with optional additive Schwarz ILU(0).
 - Added multi-GPU support for 2D `P4estMesh`es, i.e., GPU computations with MPI
   ([#3240]). A local CUDA/ROCm-aware MPI installation is required. For configuration, see
   [Parallelization](https://trixi-framework.org/TrixiDocumentation/stable/parallelization/#parallel_system_MPI)
@@ -94,6 +99,8 @@ for human readability.
   tetrahedral elements ([#3296]).
 
 #### Changed
+- The default four- through ten-stage AIMEX2 tableaus now match the spatial
+  degree-two tableaus from the supplement of Vermeire and Hedayati Nasab (2021).
 - Fixed reading uninitialized memory when refining and coarsening elements with AMR in 1D
   and 2D. For non-`isbits` element types such as `BigFloat`, this threw an
   `UndefRefError`. The interpolation and projection are now applied dimension by dimension

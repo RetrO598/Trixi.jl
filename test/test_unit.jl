@@ -13,6 +13,156 @@
     import FiniteDiff: finite_difference_jacobian!
 end
 
+@testitem "Unit: AIMEX degree-two reference tableaux" setup=[Setup] tags=[:misc_part1] begin
+    # Explicit subdiagonals from aimex/explicit/2_s_A.txt in the paper supplement.
+    subdiagonals = ((0.2645222665774714, 0.749738861563738),
+                    (0.1291368176353968, 0.2373452420186524, 0.6679345732920501),
+                    (0.07743528109894832, 0.1492059989894515, 0.2402873977959263,
+                     0.6389395886068537),
+                    (0.05181862375020253, 0.1023715044154962, 0.1631005147006825,
+                     0.2441077018772227, 0.6243578152146194),
+                    (0.03720634737003417, 0.07450314269486656, 0.1178313006154276,
+                     0.1724361533997239, 0.246959605144074, 0.6154701657695032),
+                    (0.02806808086121705, 0.0566462202875166, 0.08910771813150721,
+                     0.1284436742668761, 0.179057157772272, 0.2491078163235648,
+                     0.6094937035085136),
+                    (0.02194241226694594, 0.04450181448536282, 0.0697142370926352,
+                     0.09940430948076605, 0.1360607345021456, 0.1838226732985976,
+                     0.2506091804153595, 0.6050899429478288))
+
+    for RealT in (Float32, Float64)
+        @test Trixi.AIMEX4_2(RealT).a == Trixi.AIMEXTableau2(Val(4), RealT).a
+        for (stages, expected) in zip(4:10, subdiagonals)
+            tab = Trixi.AIMEXTableau2(Val(stages), RealT)
+            for i in 3:stages
+                @test isapprox(tab.a[i, i - 1], RealT(expected[i - 2]); rtol = 8eps(RealT))
+            end
+            @test vec(sum(tab.a; dims = 2)) ≈ tab.c
+            @test sum(tab.b) ≈ one(RealT)
+            @test sum(tab.b .* tab.c) ≈ RealT(0.5)
+        end
+    end
+end
+
+@testitem "Unit: AIMEX-ROW(6,2)" setup=[Setup] tags=[:misc_part1] begin
+    using Krylov
+    using SciMLBase: ODEProblem
+    using LinearAlgebra: norm
+
+    function nonlinear_rhs!(du, u, p, t)
+        x, y = u
+        du[1] = x + 2y + 0.1x * y
+        du[2] = x^2 - 4y + 0.3x * y
+        return nothing
+    end
+
+    @testset "Mixed nonlinear step" begin
+        prob = ODEProblem(nonlinear_rhs!, [0.8, 0.4], (0.0, 0.05))
+        alg = Trixi.AIMEXROW6_2(4, Trixi.AIMEXPartition(2, [2]))
+        integrator = Trixi.init(prob, alg; dt = 0.05)
+        sol = Trixi.solve!(integrator)
+        # Manual's nonlinear example with the updated p = 4 coefficients
+        # and the exact base-state Jacobian W = -3.76.
+        @test isapprox(sol.u[end], [0.881583858249898, 0.364024971115679];
+                       atol = 1e-12, rtol = 0)
+        stats = Trixi.aimex_statistics(integrator)
+        @test stats.implicit_stages == stats.attempted_implicit_stages == 2
+        @test stats.nonlinear_iterations == 0
+    end
+
+    @testset "Second-order convergence" begin
+        A = [-1.0 2.0; 1.0 -4.0]
+        function linear_rhs!(du, u, A, t)
+            du[1] = A[1, 1] * u[1] + A[1, 2] * u[2]
+            du[2] = A[2, 1] * u[1] + A[2, 2] * u[2]
+            return nothing
+        end
+        prob = ODEProblem(linear_rhs!, [0.8, 0.4], (0.0, 0.5), A)
+        exact = exp(0.5 * A) * prob.u0
+        for indices in (Int[], [2], [1, 2])
+            alg = Trixi.AIMEXROW6_2(4, Trixi.AIMEXPartition(2, indices))
+            errors = map((20, 40, 80)) do steps
+                integrator = Trixi.init(prob, alg; dt = 0.5 / steps)
+                sol = Trixi.solve!(integrator)
+                stats = Trixi.aimex_statistics(integrator)
+                @test stats.implicit_stages == (isempty(indices) ? 0 : 2steps)
+                if isempty(indices)
+                    @test stats.rhs_evaluations == 6steps
+                end
+                norm(sol.u[end] - exact)
+            end
+            @test 1.9 < log2(errors[1] / errors[2]) < 2.1
+            @test 1.9 < log2(errors[2] / errors[3]) < 2.1
+        end
+    end
+end
+
+@testitem "Unit: AIMEX-ROS34PW2" setup=[Setup] tags=[:misc_part1] begin
+    using Krylov
+    using SciMLBase: ODEProblem
+    using LinearAlgebra: norm, mul!
+
+    function nonlinear!(du, u, p, t)
+        x, y = u
+        du[1] = x + 2y + 0.1x * y
+        du[2] = x^2 - 4y + 0.3x * y
+        return nothing
+    end
+    h = 0.05
+    prob = ODEProblem(nonlinear!, [0.8, 0.4], (0.0, h))
+    mixed = Trixi.AIMEXPartition(2, [2])
+    @test_throws ArgumentError Trixi.AIMEXROS34PW2(9, mixed)
+    for (s, u_end, v_end, k_last) in ((8, 0.88172310237743, 0.36400113876274,
+                                       -0.02915963713622),
+                                      (10, 0.88172311905290, 0.36400116703682,
+                                       -0.02915957226755))
+        alg = Trixi.AIMEXROS34PW2(s, mixed)
+        it = Trixi.init(prob, alg; dt = h)
+        # The manual deliberately uses W = 0.8 * G_v instead of G_v.
+        gamma = 0.435866521508459
+        M = fill(1 - gamma * h * (-3.008), 1, 1)
+        Trixi.ros34pw2_stages!(it, alg, h, gamma, M)
+        @test it.u≈[u_end, v_end] atol=1e-13 rtol=0
+        @test [
+            it.k1[2],
+            it.k2[2],
+            it.ki2[2],
+            it.work[2]
+        ]≈
+        [-0.04054227831762, -0.03335200879637, -0.03512079269769, k_last] atol=1e-13 rtol=0
+    end
+
+    bad_rhs!(du, u, p, t) = fill!(du, NaN)
+    bad_prob = ODEProblem(bad_rhs!, prob.u0, prob.tspan)
+    it = Trixi.init(bad_prob, Trixi.AIMEXROS34PW2(10, mixed); dt = h)
+    @test_throws ErrorException("AIMEX-ROW received a nonfinite stage right-hand side before GMRES.") Trixi.step!(it)
+    @test it.stage_solver_cache.calls == 0
+    @test it.u == prob.u0 && it.t == first(prob.tspan)
+
+    A = [-1.0 2.0; 1.0 -4.0]
+    linear!(du, u, A, t) = mul!(du, A, u)
+    linear_prob = ODEProblem(linear!, prob.u0, (0.0, 0.5), A)
+    exact = exp(0.5 * A) * prob.u0
+    rows = Trixi.ros34pw2_rows(Val(10))
+    coupling = ntuple(i -> (sum(rows[i + 3]) - 0.125, 0.25, -0.125), 5)
+    @test_throws ArgumentError Trixi.AIMEXROS34PW2(8, mixed; coupling)
+    @test_throws ArgumentError Trixi.AIMEXROS34PW2(10, mixed;
+                                                   coupling = ntuple(_ -> (0, 0, 0), 5))
+    cases = [(s, indices, nothing) for s in (8, 10) for indices in (Int[], [2], [1, 2])]
+    for (s, indices, cross) in (cases..., (10, [2], coupling))
+        alg = Trixi.AIMEXROS34PW2(s, Trixi.AIMEXPartition(2, indices); coupling = cross)
+        errors = map((20, 40, 80)) do steps
+            it = Trixi.init(linear_prob, alg; dt = 0.5 / steps)
+            Trixi.solve!(it)
+            @test it.counters.implicit_stages == (isempty(indices) ? 0 : 4steps)
+            norm(it.u - exact)
+        end
+        orders = log2.(errors[1:2] ./ errors[2:3])
+        @info "ROS34PW2 temporal convergence" s indices orders
+        @test all(order -> 2.8 < order < 3.2, orders)
+    end
+end
+
 @testitem "Unit: Spectral analysis" setup=[Setup, UnitTests] tags=[:misc_part1] begin
     @testset "compute_kinetic_energy_spectrum" begin
         rho_2d = ones(4, 4)
