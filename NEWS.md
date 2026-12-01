@@ -8,6 +8,8 @@ for human readability.
 ## Changes in the v0.17 lifecycle
 
 #### Added
+- Added `BoundaryConditionFarField` for ideal-gas compressible Euler equations.
+  It reconstructs the far-field state from characteristic Riemann invariants.
 - Added `Trixi.AIMEXROS34PW2` with eight or ten explicit stages and four
   implicit Rosenbrock solves for third-order integration on a fixed partition.
 - Added the experimental `Trixi.AIMEXROW6_2` integrator for autonomous systems
